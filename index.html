@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>연결위키</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6;
+        }
+        /* 위키 본문 영역의 스타일 (위키피디아처럼 깔끔하게) */
+        .wiki-content p, .wiki-content ul, .wiki-content h2 {
+            margin-bottom: 1rem;
+            line-height: 1.6;
+        }
+        .wiki-content h2 {
+            font-size: 1.5rem;
+            font-weight: 600;
+            border-bottom: 1px solid #e5e7eb;
+            padding-bottom: 0.5rem;
+            margin-top: 1.5rem;
+        }
+        .wiki-content a {
+            color: #1d4ed8;
+            text-decoration: none;
+        }
+        .wiki-content a:hover {
+            text-decoration: underline;
+        }
+        .btn-primary {
+            background-color: #1d4ed8;
+            color: white;
+            padding: 0.5rem 1rem;
+            border-radius: 0.375rem;
+            transition: background-color 0.2s;
+        }
+        .btn-primary:hover {
+            background-color: #1e40af;
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+    <div id="app" class="flex-grow flex flex-col">
+        </div>
+
+    <script type="module">
+        // Firebase Imports
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        // 🔥 수정: signInAnonymously 제거, signInWithEmailAndPassword 추가
+        import { 
+            getAuth, 
+            signInWithCustomToken, 
+            onAuthStateChanged,
+            signInWithEmailAndPassword 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        // 🔥 수정: getDoc 등 Allowed Users 관련 로직 제거
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // Firestore Logging (디버깅용)
+        setLogLevel('Debug');
+
+        // Global Variables (Canvas Environment 제공)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'wiki-default-app';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth;
+        let unsubscribeSnapshot = null; // onSnapshot 리스너 관리용
+
+        // ----------------------------------------------------
+        // SECTION 1: 전역 상태 (State) 및 Firebase 설정
+        // ----------------------------------------------------
+
+        const state = {
+            isAuthReady: false,
+            userId: null,
+            loading: true,
+            page: 'login', // 'login', 'list', 'view', 'edit'
+            currentUserName: null, // 🔥 수정: 현재 로그인한 사용자 이름 (이메일 앞부분)
+            loginError: '',
+            documents: [], // 위키 문서 목록 ({ id, title, content, timestamp })
+            currentDoc: null, // 현재 보고 있거나 편집 중인 문서 객체
+        };
+
+        // Firestore Paths
+        const COLLECTION_PATH = `artifacts/${appId}/public/data/wiki_docs`;
+        // 🔥 삭제: const ALLOWED_USERS_DOC_PATH = "permissions/allowed_users_list"; 
+
+        /**
+         * Firebase를 초기화하고 사용자 인증 상태를 설정합니다.
+         */
+        function initializeFirebase() {
+            if (!firebaseConfig) {
+                console.error("Firebase 설정이 정의되지 않았습니다.");
+                state.loading = false;
+                state.page = 'error';
+                render();
+                return;
+            }
+
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+
+            // 1. 인증 상태 변경 리스너
+            onAuthStateChanged(auth, async (user) => {
+                state.isAuthReady = true;
+                state.userId = user ? user.uid : null;
+                
+                // 🔥 수정: 익명 사용자가 아니며(이메일/비밀번호로 로그인 성공), 유저 정보가 있을 때 이름을 설정
+                if (user && !user.isAnonymous && user.email) {
+                    state.currentUserName = user.email.split('@')[0];
+                    // 인증이 완료되면 문서 리스너 설정
+                    setupFirestoreListener();
+                } else {
+                    state.currentUserName = null;
+                    if(unsubscribeSnapshot) {
+                         unsubscribeSnapshot(); // 리스너 해제
+                         unsubscribeSnapshot = null;
+                    }
+                }
+
+                console.log("인증 상태 변경됨. User ID:", state.userId, "Name:", state.currentUserName);
+
+                // 초기 로딩 상태 해제 및 페이지 전환
+                if (state.page === 'loading') { 
+                    if (state.currentUserName) { // 이름이 설정되었으면 로그인 성공
+                        goToList();
+                    } else {
+                        state.page = 'login';
+                    }
+                    state.loading = false;
+                    render();
+                }
+            });
+
+            // 2. 초기 인증 토큰 처리 (Canvas 환경)
+            async function authenticate() {
+                try {
+                    if (initialAuthToken) {
+                        // 커스텀 토큰이 있다면 로그인 시도 (캔버스 환경 유지를 위해)
+                        await signInWithCustomToken(auth, initialAuthToken);
+                        console.log("커스텀 토큰으로 로그인 성공.");
+                    } else {
+                        // 🔥 익명 로그인 제거: 토큰이 없으면 사용자가 직접 로그인하도록 유도
+                        console.log("초기 인증 토큰 없음. 사용자의 이메일/비밀번호 로그인 대기.");
+                    }
+                } catch (error) {
+                    console.error("초기 인증 실패:", error);
+                }
+            }
+            
+            // onAuthStateChanged가 토큰 처리 후 상태를 업데이트할 것임
+            authenticate();
+            state.page = 'loading'; 
+            state.loading = true; // 초기화 중 로딩 상태 표시
+        }
+
+
+        // ----------------------------------------------------
+        // SECTION 2: Firestore 데이터 관리 (CRUD)
+        // ----------------------------------------------------
+
+        // ... setupFirestoreListener 함수는 유지
+
+        /**
+         * Firestore에서 위키 문서 목록의 실시간 변경을 감시합니다.
+         */
+        function setupFirestoreListener() {
+            if (unsubscribeSnapshot) {
+                unsubscribeSnapshot(); // 기존 리스너 해제
+            }
+
+            const q = query(collection(db, COLLECTION_PATH));
+            
+            unsubscribeSnapshot = onSnapshot(q, (snapshot) => {
+                const docs = [];
+                snapshot.forEach((doc) => {
+                    docs.push({ id: doc.id, ...doc.data() });
+                });
+                
+                // 생성 시간을 기준으로 내림차순 정렬 (최신 문서가 위에 오도록)
+                docs.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+                
+                state.documents = docs;
+
+                // 현재 보고 있는 문서가 업데이트되었는지 확인
+                if (state.currentDoc) {
+                    const updatedDoc = docs.find(d => d.id === state.currentDoc.id);
+                    if (updatedDoc) {
+                        state.currentDoc = updatedDoc;
+                    }
+                }
+
+                console.log("Firestore 데이터 업데이트됨:", state.documents.length, "개 문서");
+                render(); // 데이터 변경 시 UI 갱신
+            }, (error) => {
+                console.error("Firestore 리스너 오류:", error);
+            });
+        }
+
+
+        /**
+         * 새 문서를 저장하거나 기존 문서를 업데이트합니다.
+         */
+        async function saveDocument(title, content) {
+            if (!state.userId) {
+                console.error("인증되지 않아 저장할 수 없습니다.");
+                return;
+            }
+
+            const docData = {
+                title: title.trim(),
+                content: content.trim(),
+                editor: state.currentUserName, // 🔥 수정: currentUserName 사용
+                timestamp: Date.now()
+            };
+
+            try {
+                if (state.page === 'edit' && state.currentDoc && state.currentDoc.id) {
+                    // 기존 문서 업데이트
+                    const docRef = doc(db, COLLECTION_PATH, state.currentDoc.id);
+                    await setDoc(docRef, docData, { merge: true });
+                    console.log("문서 업데이트 성공:", state.currentDoc.id);
+                    
+                } else {
+                    // 새 문서 추가
+                    const docRef = doc(collection(db, COLLECTION_PATH));
+                    await setDoc(docRef, docData);
+                    console.log("새 문서 생성 성공:", docRef.id);
+                }
+                
+                goToList(); // 목록 페이지로 돌아가기
+            } catch (e) {
+                console.error("문서 저장 중 오류 발생:", e);
+                // 사용자에게 오류 메시지를 표시하는 UI 로직 필요
+            }
+        }
+
+        /**
+         * 문서를 삭제합니다.
+         */
+        async function deleteDocument(docId) {
+            if (!state.userId) {
+                console.error("인증되지 않아 삭제할 수 없습니다.");
+                return;
+            }
+            if (!docId) return;
+
+            if (!window.confirm("정말로 이 문서를 삭제하시겠습니까?")) {
+                return;
+            }
+
+            try {
+                const docRef = doc(db, COLLECTION_PATH, docId);
+                await deleteDoc(docRef);
+                console.log("문서 삭제 성공:", docId);
+                goToList();
+            } catch (e) {
+                console.error("문서 삭제 중 오류 발생:", e);
+            }
+        }
+
+
+        // ----------------------------------------------------
+        // SECTION 3: 페이지 이동 및 사용자 액션
+        // ----------------------------------------------------
+
+        /**
+         * 🔥 수정: 이메일과 비밀번호로 로그인 처리 (Firebase Auth 서버 사용)
+         * @param {string} email - 사용자 이메일 (ID 역할)
+         * @param {string} password - 사용자 비밀번호
+         */
+        async function handleLogin(email, password) {
+            email = email.trim();
+            password = password.trim();
+            if (!email || !password || state.loading) return;
+
+            // 1. Loading state on
+            state.loading = true;
+            state.loginError = '';
+            render(); 
+
+            try {
+                const auth = getAuth(app);
+                
+                // 2. Firebase Auth 서버에 아이디/비밀번호 확인 요청
+                const userCredential = await signInWithEmailAndPassword(auth, email, password);
+                
+                // 3. 로그인 성공 시 상태 업데이트 및 페이지 전환
+                state.currentUserName = userCredential.user.email.split('@')[0]; // 이름 설정
+                state.loginError = '';
+                goToList(); // 목록 페이지로 이동
+                
+            } catch (e) {
+                console.error("로그인 중 오류 발생:", e);
+                
+                // Firebase 오류 코드를 사용자 친화적으로 변환
+                let errorMessage = '로그인 오류가 발생했습니다. 관리자에게 문의하세요.';
+                if (e.code === 'auth/invalid-email') {
+                    errorMessage = '유효하지 않은 이메일 형식입니다.';
+                } else if (e.code === 'auth/user-not-found' || e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential') {
+                    errorMessage = '아이디(이메일) 또는 비밀번호가 올바르지 않습니다.';
+                }
+                
+                state.loginError = errorMessage;
+                state.currentUserName = null; 
+                state.page = 'login';
+                
+            } finally {
+                // 4. Loading state off and render
+                state.loading = false;
+                render(); 
+            }
+        }
+
+        function goToList() {
+            state.page = 'list';
+            state.currentDoc = null;
+            render();
+        }
+
+        function viewDocument(docId) {
+            const doc = state.documents.find(d => d.id === docId);
+            if (doc) {
+                state.currentDoc = doc;
+                state.page = 'view';
+                render();
+            } else {
+                console.error("문서를 찾을 수 없습니다:", docId);
+            }
+        }
+
+        function goToNew() {
+            state.currentDoc = null;
+            state.page = 'edit';
+            render();
+        }
+
+        function goToEdit() {
+            if (state.currentDoc) {
+                state.page = 'edit';
+                render();
+            }
+        }
+
+        function cancelEdit() {
+            if (state.currentDoc) {
+                state.page = 'view'; // 기존 문서 보기로 돌아감
+            } else {
+                state.page = 'list'; // 새 문서 작성 중이었으면 목록으로 돌아감
+            }
+            render();
+        }
+
+
+        // ----------------------------------------------------
+        // SECTION 4: UI 렌더링 함수
+        // ----------------------------------------------------
+
+        // ... render, renderLoading 함수는 유지
+
+        // 🔥 수정: 로그인 화면 (이름 -> 이메일/비밀번호)
+        function renderLoginView() {
+            return `
+                <div class="flex flex-grow items-center justify-center p-4">
+                    <div class="bg-white p-8 rounded-xl shadow-2xl w-full max-w-md transform transition duration-500 hover:scale-[1.02]">
+                        <h1 class="text-3xl font-bold text-gray-800 mb-6 text-center">위키 로그인</h1>
+                        <p class="text-center text-sm text-red-600 mb-4">${state.loginError}</p>
+                        
+                        <div class="space-y-4">
+                            <div>
+                                <label for="emailInput" class="block text-sm font-medium text-gray-700 mb-1">아이디 (이메일)</label>
+                                <input type="email" id="emailInput" placeholder="Firebase에 등록된 이메일 주소" 
+                                    class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800">
+                            </div>
+                            <div>
+                                <label for="passwordInput" class="block text-sm font-medium text-gray-700 mb-1">비밀번호</label>
+                                <input type="password" id="passwordInput" placeholder="비밀번호" 
+                                    class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800"
+                                    onkeypress="if(event.key === 'Enter') document.getElementById('loginButton').click();">
+                            </div>
+                            <button id="loginButton" class="w-full btn-primary font-semibold text-lg hover:shadow-lg transition">
+                                ${state.loading ? '로그인 중...' : '로그인'}
+                            </button>
+                        </div>
+                        
+                        <p class="mt-6 text-xs text-gray-500 text-center">
+                            ⚠️ 보안: 이 앱은 **Firebase Email/Password Authentication**을 사용합니다.<br/>
+                            ID/PW는 웹 코드에 노출되지 않으며, Firebase 서버에 안전하게 저장됩니다.
+                        </p>
+                    </div>
+                </div>
+            `;
+        }
+
+        // 공통 헤더
+        function renderHeader() {
+            // ... (navItems 로직 유지)
+
+            return `
+                <header class="bg-white shadow-md sticky top-0 z-10">
+                    <div class="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex justify-between items-center">
+                        <div class="flex items-center space-x-4">
+                            <h1 class="text-2xl font-bold text-gray-900 cursor-pointer" onclick="goToList()">간단 위키</h1>
+                            <nav class="hidden md:flex space-x-2">
+                                </nav>
+                        </div>
+                        <div class="text-sm text-gray-600">
+                            환영합니다, <span class="font-semibold text-gray-800">${state.currentUserName}</span>님!
+                        </div>
+                    </div>
+                </header>
+            `;
+        }
+
+        // ... renderListView, renderDocumentView, renderEditView, renderError 함수는 유지
+
+        // ----------------------------------------------------
+        // SECTION 5: 이벤트 핸들러 및 초기화
+        // ----------------------------------------------------
+
+        /**
+         * 동적으로 생성된 요소에 이벤트 리스너를 다시 붙입니다.
+         */
+        function attachEventListeners() {
+            // 로그인 버튼
+            const $loginBtn = document.getElementById('loginButton');
+            if ($loginBtn) {
+                $loginBtn.onclick = () => {
+                    // 🔥 수정: 이메일과 비밀번호를 가져와 handleLogin에 전달
+                    const email = document.getElementById('emailInput').value;
+                    const password = document.getElementById('passwordInput').value;
+                    handleLogin(email, password);
+                };
+            }
+
+            // ... (나머지 이벤트 리스너 유지)
+            const $saveBtn = document.getElementById('saveEditBtn');
+            if ($saveBtn) {
+                $saveBtn.onclick = () => {
+                    const title = document.getElementById('editTitle').value;
+                    const content = document.getElementById('editContent').value;
+                    if (title && content) {
+                        saveDocument(title, content);
+                    } else {
+                        console.error("제목과 내용을 모두 입력해주세요.");
+                        const saveBtnText = $saveBtn.textContent;
+                        $saveBtn.textContent = '❌ 제목과 내용을 입력해주세요!';
+                        $saveBtn.classList.add('bg-red-500', 'hover:bg-red-600');
+                        
+                        setTimeout(() => {
+                            $saveBtn.textContent = saveBtnText;
+                            $saveBtn.classList.remove('bg-red-500', 'hover:bg-red-600');
+                        }, 2000);
+                    }
+                };
+            }
+            
+            // 편집/추가 화면 취소 버튼
+            const $cancelBtn = document.getElementById('cancelEditBtn');
+            if ($cancelBtn) {
+                $cancelBtn.onclick = cancelEdit;
+            }
+        }
+
+        // 앱 시작
+        initializeFirebase();
+
+    </script>
+</body>
+</html>

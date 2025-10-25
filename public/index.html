@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>연결위키</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f3f4f6;
+            /* 모바일 300ms 클릭 지연 제거 */
+            touch-action: manipulation;
+        }
+        /* 위키 본문 영역의 스타일 */
+        .wiki-content p, .wiki-content ul, .wiki-content h2 {
+            margin-bottom: 1rem;
+            line-height: 1.6;
+        }
+        .wiki-content h2 {
+            font-size: 1.5rem;
+            font-weight: 600;
+            border-bottom: 1px solid #e5e7eb;
+            padding-bottom: 0.5rem;
+            margin-top: 1.5rem;
+        }
+        .wiki-content a {
+            color: #1d4ed8;
+            text-decoration: none;
+        }
+        .wiki-content a:hover {
+            text-decoration: underline;
+        }
+        .btn-primary {
+            background-color: #1d4ed8;
+            color: white;
+            padding: 0.5rem 1rem;
+            border-radius: 0.375rem;
+            transition: background-color 0.2s;
+        }
+        .btn-primary:hover {
+            background-color: #1e40af;
+        }
+        /* 터치 가능한 요소가 배경에 묻히지 않도록 강제 적용 */
+        .cursor-pointer, button, a {
+            -webkit-tap-highlight-color: transparent;
+            cursor: pointer;
+        }
+    </style>
+</head>
+<body class="min-h-screen flex flex-col">
+
+    <div id="app" class="flex-grow flex flex-col">
+        </div>
+
+    <script type="module">
+        // ----------------------------------------------------
+        // SECTION 0: Firebase SDK Import 및 전역 변수 선언
+        // ----------------------------------------------------
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { 
+            getAuth, 
+            signInWithCustomToken, 
+            onAuthStateChanged,
+            signInWithEmailAndPassword 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        setLogLevel('Debug');
+
+        // *************** 🔥 프로젝트 설정 ***************
+        // 이 부분을 Firebase 콘솔에서 복사한 실제 설정으로 대체해야 합니다.
+        const firebaseConfig = {
+            apiKey: "AIzaSyCjPazjPl9Y58ewDrCjRXMsNr4alnyz6Zs",
+            authDomain: "wikiyeongyeol.firebaseapp.com",
+            projectId: "wikiyeongyeol",
+            storageBucket: "wikiyeongyeol.firebasestorage.app",
+            messagingSenderId: "1096352434449",
+            appId: "1:1096352434449:web:35a86a046d867dd07de4b0"
+        };
+        
+        // Firebase 핵심 객체 (전역에서 접근 가능하도록 let으로 선언)
+        let app, db, auth;
+        let unsubscribeSnapshot = null; // Firestore 리스너 관리용
+        const appId = 'wiki-default-app';
+        const initialAuthToken = null; 
+
+        // ----------------------------------------------------
+        // SECTION 1: 전역 상태 (State) 및 Firebase 설정
+        // ----------------------------------------------------
+
+        const state = {
+            isAuthReady: false,
+            userId: null,
+            loading: true,
+            page: 'loading',
+            currentUserName: null,
+            loginError: '',
+            documents: [],
+            currentDoc: null,
+        };
+
+        const COLLECTION_PATH = `artifacts/${appId}/public/data/wiki_docs`;
+
+        /**
+         * Firebase를 초기화하고 사용자 인증 상태를 설정합니다.
+         */
+        function initializeFirebase() {
+            // 🔥 핵심: app, db, auth는 여기서 초기화되어야 합니다.
+            app = initializeApp(firebaseConfig);
+            db = getFirestore(app);
+            auth = getAuth(app);
+            
+            // 1. 인증 상태 변경 리스너
+            onAuthStateChanged(auth, async (user) => {
+                state.isAuthReady = true;
+                state.userId = user ? user.uid : null;
+                
+                if (user && !user.isAnonymous && user.email) {
+                    state.currentUserName = user.email.split('@')[0];
+                    setupFirestoreListener();
+                } else {
+                    state.currentUserName = null;
+                    if(unsubscribeSnapshot) {
+                        unsubscribeSnapshot();
+                        unsubscribeSnapshot = null;
+                    }
+                }
+
+                console.log("인증 상태 변경됨. User ID:", state.userId, "Name:", state.currentUserName);
+
+                // 초기 로딩 상태 해제 및 페이지 전환
+                if (state.page === 'loading') { 
+                    if (state.currentUserName) {
+                        goToList();
+                    } else {
+                        state.page = 'login';
+                    }
+                    state.loading = false;
+                    render();
+                }
+            });
+
+            // 2. 초기 인증 토큰 처리 (Canvas 환경)
+            async function authenticate() {
+                try {
+                    if (initialAuthToken) {
+                        await signInWithCustomToken(auth, initialAuthToken);
+                        console.log("커스텀 토큰으로 로그인 성공.");
+                    } else {
+                        console.log("초기 인증 토큰 없음. 사용자의 이메일/비밀번호 로그인 대기.");
+                    }
+                } catch (error) {
+                    console.error("초기 인증 실패:", error);
+                }
+            }
+            
+            authenticate();
+            render(); 
+        }
+
+
+        // ----------------------------------------------------
+        // SECTION 2: Firestore 데이터 관리 (CRUD)
+        // ----------------------------------------------------
+
+        /**
+         * Firestore에서 위키 문서 목록의 실시간 변경을 감시합니다.
+         */
+        function setupFirestoreListener() {
+            if (unsubscribeSnapshot) {
+                unsubscribeSnapshot();
+            }
+            
+            const q = query(collection(db, COLLECTION_PATH)); 
+            
+            unsubscribeSnapshot = onSnapshot(q, (snapshot) => {
+                const docs = [];
+                snapshot.forEach((doc) => {
+                    docs.push({ id: doc.id, ...doc.data() });
+                });
+                
+                docs.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+                
+                state.documents = docs;
+                if (state.currentDoc) {
+                    const updatedDoc = docs.find(d => d.id === state.currentDoc.id);
+                    if (updatedDoc) {
+                        state.currentDoc = updatedDoc;
+                    }
+                }
+
+                console.log("Firestore 데이터 업데이트됨:", state.documents.length, "개 문서");
+                render();
+            }, (error) => {
+                console.error("Firestore 리스너 오류:", error);
+                // Firestore 규칙 문제 발생 시 로그인 화면으로 돌리거나 오류 표시
+                state.loginError = "데이터 로딩 중 오류 발생. Firestore 규칙을 확인하세요.";
+                render();
+            });
+        }
+
+
+        /**
+         * 새 문서를 저장하거나 기존 문서를 업데이트합니다. (필드 확장 반영)
+         */
+        async function saveDocument(title, imageUrl, summary, intro, nationality, controversy) {
+            if (!state.userId) {
+                console.error("인증되지 않아 저장할 수 없습니다.");
+                return;
+            }
+
+            const docData = {
+                title: title.trim(),
+                imageUrl: imageUrl.trim(), // 사진 URL
+                summary: summary.trim(),   // 개요
+                intro: intro.trim(),       // 인물 소개
+                nationality: nationality.trim(), // 국적
+                controversy: controversy.trim(), // 논란
+                editor: state.currentUserName,
+                timestamp: Date.now()
+            };
+
+            try {
+                if (state.page === 'edit' && state.currentDoc && state.currentDoc.id) {
+                    const docRef = doc(db, COLLECTION_PATH, state.currentDoc.id);
+                    await setDoc(docRef, docData, { merge: true });
+                    console.log("문서 업데이트 성공:", state.currentDoc.id);
+                    
+                } else {
+                    const docRef = doc(collection(db, COLLECTION_PATH));
+                    await setDoc(docRef, docData);
+                    console.log("새 문서 생성 성공:", docRef.id);
+                }
+                
+                goToList();
+            } catch (e) {
+                console.error("문서 저장 중 오류 발생:", e);
+            }
+        }
+
+        /**
+         * 문서를 삭제합니다.
+         */
+        async function deleteDocument(docId) {
+            if (!state.userId) {
+                console.error("인증되지 않아 삭제할 수 없습니다.");
+                return;
+            }
+            if (!docId) return;
+
+            if (!window.confirm("정말로 이 문서를 삭제하시겠습니까?")) {
+                return;
+            }
+
+            try {
+                const docRef = doc(db, COLLECTION_PATH, docId);
+                await deleteDoc(docRef);
+                console.log("문서 삭제 성공:", docId);
+                goToList();
+            } catch (e) {
+                console.error("문서 삭제 중 오류 발생:", e);
+            }
+        }
+
+
+        // ----------------------------------------------------
+        // SECTION 3: 페이지 이동 및 사용자 액션
+        // ----------------------------------------------------
+        
+        async function handleLogin(email, password) {
+            email = email.trim();
+            password = password.trim();
+            if (!email || !password || state.loading) return;
+
+            state.loading = true;
+            state.loginError = '';
+            render(); 
+
+            try {
+                const auth = getAuth(app);
+                
+                const userCredential = await signInWithEmailAndPassword(auth, email, password);
+                
+                state.currentUserName = userCredential.user.email.split('@')[0];
+                state.loginError = '';
+                goToList();
+                
+            } catch (e) {
+                console.error("로그인 중 오류 발생:", e);
+                
+                let errorMessage = '로그인 오류가 발생했습니다. 관리자에게 문의하세요.';
+                if (e.code === 'auth/invalid-email') {
+                    errorMessage = '유효하지 않은 이메일 형식입니다.';
+                } else if (e.code === 'auth/user-not-found' || e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential') {
+                    errorMessage = '아이디(이메일) 또는 비밀번호가 올바르지 않습니다.';
+                }
+                
+                state.loginError = errorMessage;
+                state.currentUserName = null; 
+                state.page = 'login';
+                
+            } finally {
+                state.loading = false;
+                render(); 
+            }
+        }
+
+        function goToList() {
+            state.page = 'list';
+            state.currentDoc = null;
+            render();
+        }
+
+        function viewDocument(docId) {
+            const doc = state.documents.find(d => d.id === docId);
+            if (doc) {
+                state.currentDoc = doc;
+                state.page = 'view';
+                render();
+            } else {
+                console.error("문서를 찾을 수 없습니다:", docId);
+            }
+        }
+
+        /** 새 문서 작성 버튼 클릭 시 호출되는 함수 */
+        function goToNew() {
+            state.currentDoc = null;
+            state.page = 'edit';
+            render(); // renderEditView()가 호출됨
+        }
+
+        function goToEdit() {
+            if (state.currentDoc) {
+                state.page = 'edit';
+                render();
+            }
+        }
+
+        function cancelEdit() {
+            if (state.currentDoc) {
+                state.page = 'view';
+            } else {
+                state.page = 'list';
+            }
+            render();
+        }
+
+
+        // ----------------------------------------------------
+        // SECTION 4: UI 렌더링 함수
+        // ----------------------------------------------------
+
+        /**
+         * 메인 렌더링 함수: 현재 상태에 따라 적절한 뷰를 표시합니다. (모바일 반응형 고려)
+         */
+        function render() {
+            const $app = document.getElementById('app');
+            if (!$app) return;
+
+            let content = '';
+            let isFullPage = false; 
+
+            if (state.loading && state.page === 'loading') {
+                content = renderLoading();
+                isFullPage = true;
+            } else if (state.page === 'login' || state.loginError) {
+                content = renderLoginView();
+                isFullPage = true;
+            } else if (state.page === 'list') {
+                content = renderListView();
+            } else if (state.page === 'view') {
+                content = renderDocumentView();
+            } else if (state.page === 'edit') {
+                content = renderEditView();
+            } else {
+                content = renderError("알 수 없는 페이지입니다.");
+                isFullPage = true;
+            }
+
+            if (isFullPage) {
+                $app.innerHTML = content;
+            } else {
+                $app.innerHTML = `
+                    ${renderHeader()}
+                    <main class="flex-grow w-full p-4 sm:max-w-4xl sm:mx-auto sm:p-6 lg:p-8">
+                        ${content}
+                    </main>
+                `;
+            }
+
+            // 동적 요소에 이벤트 리스너 재부착
+            attachEventListeners();
+        }
+
+        function renderLoading() {
+            return `
+                <div class="flex flex-grow items-center justify-center p-4">
+                    <div class="text-center">
+                        <svg class="animate-spin h-10 w-10 text-blue-600 mx-auto mb-4" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                        <p class="text-lg text-gray-700 font-medium">인증 및 데이터 로딩 중...</p>
+                        <p class="text-sm text-gray-500 mt-1">잠시만 기다려주세요.</p>
+                    </div>
+                </div>
+            `;
+        }
+        
+        function renderHeader() {
+            return `
+                <header class="bg-white shadow-md sticky top-0 z-10">
+                    <div class="w-full mx-auto px-4 sm:max-w-4xl sm:px-6 lg:px-8 py-3 flex justify-between items-center">
+                        <div class="flex items-center space-x-4">
+                            <a href="#" class="text-2xl font-bold text-gray-900 cursor-pointer" onclick="goToList(); return false;">연결 위키</a>
+                            <nav class="hidden md:flex space-x-2">
+                            </nav>
+                        </div>
+                        <div class="text-sm text-gray-600">
+                            환영합니다, <span class="font-semibold text-gray-800">${state.currentUserName}</span>님!
+                        </div>
+                    </div>
+                </header>
+            `;
+        }
+
+        function renderLoginView() {
+            return `
+                <div class="flex flex-grow items-center justify-center p-4">
+                    <div class="bg-white p-8 rounded-xl shadow-2xl w-full max-w-md transform transition duration-500 hover:scale-[1.02]">
+                        <h1 class="text-3xl font-bold text-gray-800 mb-6 text-center">위키 로그인</h1>
+                        <p class="text-center text-sm text-red-600 mb-4">${state.loginError}</p>
+                        
+                        <div class="space-y-4">
+                            <div>
+                                <label for="emailInput" class="block text-sm font-medium text-gray-700 mb-1">아이디 (이메일)</label>
+                                <input type="email" id="emailInput" placeholder="Firebase에 등록된 이메일 주소" 
+                                    class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800">
+                            </div>
+                            <div>
+                                <label for="passwordInput" class="block text-sm font-medium text-gray-700 mb-1">비밀번호</label>
+                                <input type="password" id="passwordInput" placeholder="비밀번호" 
+                                    class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800"
+                                    onkeypress="if(event.key === 'Enter') document.getElementById('loginButton').click();">
+                            </div>
+                            <button id="loginButton" class="w-full btn-primary font-semibold text-lg hover:shadow-lg transition">
+                                ${state.loading ? '로그인 중...' : '로그인'}
+                            </button>
+                        </div>
+                        
+                        <p class="mt-6 text-xs text-gray-500 text-center">
+                            ⚠️ 보안: 이 앱은 **Firebase Email/Password Authentication**을 사용합니다.<br/>
+                            대충 여러분들 ID/비번이 코드로 노출되지 않는 다는 말이예요~ 걱정말아요 ㅎㅎ
+                        </p>
+                    </div>
+                </div>
+            `;
+        }
+        
+        function renderListView() {
+            const docListHtml = state.documents.length > 0
+                ? state.documents.map(doc => `
+                    <div class="flex justify-between items-center p-4 border-b hover:bg-gray-50 cursor-pointer transition" onclick="viewDocument('${doc.id}')">
+                        <div class="flex-grow">
+                            <h2 class="text-xl font-semibold text-gray-800">${doc.title}</h2>
+                            <p class="text-sm text-gray-500">작성자: ${doc.editor || '알 수 없음'} | 최종 수정: ${new Date(doc.timestamp).toLocaleString('ko-KR')}</p>
+                        </div>
+                    </div>
+                `).join('')
+                : '<p class="text-gray-500 text-center py-10">문서가 없습니다. 새 문서를 작성해 보세요.</p>';
+
+            return `
+                <div class="flex justify-between items-center mb-6">
+                    <h1 class="text-3xl font-bold text-gray-800">문서 목록 (${state.documents.length}개)</h1>
+                    <button class="btn-primary" onclick="goToNew()">+ 새 문서 작성</button>
+                </div>
+                <div class="bg-white rounded-lg shadow-xl divide-y divide-gray-200">
+                    ${docListHtml}
+                </div>
+            `;
+        }
+        
+        function renderDocumentView() {
+            if (!state.currentDoc) return renderError("문서가 선택되지 않았습니다.");
+            
+            const doc = state.currentDoc;
+            // 개행 문자만 <br>로 변환하여 내용을 표시합니다.
+            const format = (text) => (text || '').replace(/\n/g, '<br>');
+            const imageUrl = doc.imageUrl || '';
+            
+            // 섹션 데이터가 비어있지 않은 경우에만 HTML을 생성하는 헬퍼 함수
+            const renderSection = (title, content) => {
+                if (!content || content.trim() === '') return '';
+                return `
+                    <h2 class="text-2xl font-bold mt-8 mb-4 border-b pb-2 text-gray-800">${title}</h2>
+                    <div class="wiki-content text-gray-800 text-lg leading-relaxed">${format(content)}</div>
+                `;
+            };
+
+            return `
+                <div class="flex justify-between items-start mb-6 border-b pb-4">
+                    <h1 class="text-4xl font-extrabold text-gray-900">${doc.title}</h1>
+                    <div class="flex space-x-3 mt-1">
+                        <button class="btn-primary bg-yellow-600 hover:bg-yellow-700" onclick="goToEdit()">편집</button>
+                        <button class="btn-primary bg-red-600 hover:bg-red-700" onclick="deleteDocument('${doc.id}')">삭제</button>
+                    </div>
+                </div>
+
+                <div class="text-sm text-gray-500 mb-6 border-b pb-3">
+                    <p>작성자: <span class="font-semibold">${doc.editor || '알 수 없음'}</span></p>
+                    <p>최종 수정일: ${new Date(doc.timestamp).toLocaleString('ko-KR')}</p>
+                </div>
+                
+                <div class="bg-white p-6 rounded-lg shadow-xl">
+                    <div class="md:flex md:space-x-6">
+                        ${imageUrl ? `
+                            <div class="mb-4 md:mb-0 md:w-1/3 flex-shrink-0">
+                                <img src="${imageUrl}" alt="${doc.title} 이미지" class="w-full h-auto object-cover rounded-lg shadow-md border border-gray-200">
+                            </div>
+                        ` : ''}
+
+                        <div class="md:w-2/3 ${imageUrl ? '' : 'md:w-full'}">
+                            <h2 class="text-2xl font-bold mb-4 text-gray-800">개요</h2>
+                            <div class="p-4 bg-gray-50 rounded-lg border border-gray-200 mb-6">
+                                <p class="text-lg text-gray-700 leading-relaxed">${format(doc.summary)}</p>
+                            </div>
+
+                            <table class="w-full border-collapse border border-gray-300 text-sm">
+                                <tbody>
+                                    <tr>
+                                        <th class="w-1/4 p-2 bg-gray-100 border border-gray-300 text-left font-semibold">인물 소개</th>
+                                        <td class="w-3/4 p-2 border border-gray-300">${format(doc.intro) || '-'}</td>
+                                    </tr>
+                                    <tr>
+                                        <th class="w-1/4 p-2 bg-gray-100 border border-gray-300 text-left font-semibold">국적</th>
+                                        <td class="w-3/4 p-2 border border-gray-300">${format(doc.nationality) || '-'}</td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    ${renderSection("논란", doc.controversy)}
+                    
+                </div>
+            `;
+        }
+
+        /** 새 문서 작성/편집 화면 렌더링 함수 (필드 확장) */
+        function renderEditView() {
+            const isNew = !state.currentDoc;
+            const doc = state.currentDoc || {};
+            
+            // 기존 데이터 로드 (없으면 빈 문자열)
+            const title = doc.title || '';
+            const imageUrl = doc.imageUrl || '';
+            const summary = doc.summary || '';
+            const intro = doc.intro || '';
+            const nationality = doc.nationality || '';
+            const controversy = doc.controversy || '';
+
+            return `
+                <div class="mb-6">
+                    <h1 class="text-3xl font-bold text-gray-800">${isNew ? '새 문서 작성' : '문서 편집: ' + title}</h1>
+                </div>
+                
+                <div class="space-y-6 bg-white p-6 rounded-lg shadow-lg">
+                    
+                    <div>
+                        <label for="editTitle" class="block text-lg font-medium text-gray-700 mb-2">제목</label>
+                        <input type="text" id="editTitle" value="${title}" placeholder="문서 제목"
+                            class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800 text-xl font-semibold">
+                    </div>
+
+                    <div>
+                        <label for="editImageUrl" class="block text-lg font-medium text-gray-700 mb-2">사진 URL (선택)</label>
+                        <input type="url" id="editImageUrl" value="${imageUrl}" placeholder="이미지 파일의 직접 링크 (예: https://taehoon.com/image.jpg)"
+                            class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800">
+                    </div>
+
+                    <h2 class="text-2xl font-bold text-gray-800 pt-4 border-t mt-4">위키 섹션 작성</h2>
+
+                    <div>
+                        <label for="editSummary" class="block text-lg font-medium text-gray-700 mb-2">개요 (필수)</label>
+                        <textarea id="editSummary" rows="5" placeholder="문서의 핵심 내용을 요약해주세요."
+                            class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800">${summary}</textarea>
+                    </div>
+
+                    <div>
+                        <label for="editIntro" class="block text-lg font-medium text-gray-700 mb-2">인물 소개</label>
+                        <textarea id="editIntro" rows="3" placeholder="이 사람의 주요 정보"
+                            class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800">${intro}</textarea>
+                    </div>
+
+                    <div>
+                        <label for="editNationality" class="block text-lg font-medium text-gray-700 mb-2">별명</label>
+                        <input type="text" id="editNationality" value="${nationality}" placeholder="조인성"
+                            class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800">
+                    </div>
+
+                    <div>
+                        <label for="editControversy" class="block text-lg font-medium text-gray-700 mb-2">논란 및 사건사고</label>
+                        <textarea id="editControversy" rows="10" placeholder="이 인물의 논란 및 사건사고를 상세히 적어주세요."
+                            class="w-full p-3 border border-gray-300 rounded-lg focus:ring-blue-500 focus:border-blue-500 text-gray-800">${controversy}</textarea>
+                    </div>
+                    
+                    <div class="flex justify-end space-x-3">
+                        <button id="cancelEditBtn" class="px-4 py-2 text-gray-600 border border-gray-300 rounded-lg hover:bg-gray-100 transition">취소</button>
+                        <button id="saveEditBtn" class="btn-primary px-4 py-2">저장하기</button>
+                    </div>
+                </div>
+            `;
+        }
+
+        function renderError(message) {
+            return `
+                <div class="flex flex-grow items-center justify-center p-4">
+                    <div class="text-center bg-red-50 border border-red-300 p-8 rounded-lg shadow-md max-w-lg">
+                        <h1 class="text-2xl font-bold text-red-700 mb-3">⚠️ 오류 발생</h1>
+                        <p class="text-red-600">${message}</p>
+                        <button class="mt-5 btn-primary bg-red-600 hover:bg-red-700" onclick="goToList()">목록으로 돌아가기</button>
+                    </div>
+                </div>
+            `;
+        }
+
+
+        // ----------------------------------------------------
+        // SECTION 5: 이벤트 핸들러 및 초기화
+        // ----------------------------------------------------
+
+        /**
+         * 동적으로 생성된 요소에 이벤트 리스너를 다시 붙입니다.
+         */
+        function attachEventListeners() {
+            // 로그인 버튼
+            const $loginBtn = document.getElementById('loginButton');
+            if ($loginBtn) {
+                $loginBtn.onclick = () => {
+                    const email = document.getElementById('emailInput').value;
+                    const password = document.getElementById('passwordInput').value;
+                    handleLogin(email, password);
+                };
+            }
+
+            // 문서 저장 버튼 (필드 확장 반영)
+            const $saveBtn = document.getElementById('saveEditBtn');
+            if ($saveBtn) {
+                $saveBtn.onclick = () => {
+                    const title = document.getElementById('editTitle').value;
+                    const imageUrl = document.getElementById('editImageUrl').value;
+                    const summary = document.getElementById('editSummary').value;
+                    const intro = document.getElementById('editIntro').value;
+                    const nationality = document.getElementById('editNationality').value;
+                    const controversy = document.getElementById('editControversy').value;
+                    
+                    if (title && summary) {
+                        // 새로운 필드를 포함하여 함수 호출
+                        saveDocument(title, imageUrl, summary, intro, nationality, controversy);
+                    } else {
+                        console.error("제목과 개요는 반드시 입력해야 합니다.");
+                        const saveBtnText = $saveBtn.textContent;
+                        $saveBtn.textContent = '❌ 제목과 개요를 입력해주세요!';
+                        $saveBtn.classList.add('bg-red-500', 'hover:bg-red-600');
+                        
+                        setTimeout(() => {
+                            $saveBtn.textContent = saveBtnText;
+                            $saveBtn.classList.remove('bg-red-500', 'hover:bg-red-600');
+                        }, 2000);
+                    }
+                };
+            }
+            
+            // 편집/추가 화면 취소 버튼
+            const $cancelBtn = document.getElementById('cancelEditBtn');
+            if ($cancelBtn) {
+                $cancelBtn.onclick = cancelEdit;
+            }
+        }
+
+        // 앱 시작
+        initializeFirebase();
+        
+        // HTML의 'onclick'에서 모듈 스코프의 함수를 호출할 수 있도록 window 객체에 연결 (필수!)
+        window.goToNew = goToNew;
+        window.viewDocument = viewDocument;
+        window.deleteDocument = deleteDocument;
+        window.goToList = goToList; 
+
+    </script>
+</body>
+</html>
